@@ -1437,7 +1437,7 @@ export class Server {
     const activeSessions = supervisor.listActiveSessions();
     const pinnedSessions = this.db.listPinnedWorkspaceSessions();
     return workspaceJsonResponse({
-      enabled: capabilities.opencodeInstalled,
+      enabled: capabilities.opencodeInstalled || capabilities.piInstalled,
       capabilities,
       activeSessionCount: activeSessions.length,
       // What is waiting on the user. A session blocked on a question or a
@@ -1806,6 +1806,18 @@ export class Server {
     if (typeof body.opencodeBinaryPath === "string") {
       updated.opencodeBinaryPath = body.opencodeBinaryPath.trim() || undefined;
     }
+    // piBinaryPath: same pattern — for pi installs outside the PATH walk.
+    if (typeof body.piBinaryPath === "string") {
+      updated.piBinaryPath = body.piBinaryPath.trim() || undefined;
+    }
+    // agentBackend: 'opencode' (default) or 'pi' — which engine runs
+    // workspace sessions. Reject other values.
+    if (
+      typeof body.agentBackend === "string" &&
+      (body.agentBackend === "opencode" || body.agentBackend === "pi")
+    ) {
+      updated.agentBackend = body.agentBackend;
+    }
     // projectsPath: empty string resets to the per-OS default.
     if (typeof body.projectsPath === "string") {
       updated.projectsPath = body.projectsPath.trim() || undefined;
@@ -1964,6 +1976,10 @@ export class Server {
     const opencodeBinaryPath = typeof settings.opencodeBinaryPath === "string"
       ? settings.opencodeBinaryPath
       : "";
+    const piBinaryPath = typeof settings.piBinaryPath === "string"
+      ? settings.piBinaryPath
+      : "";
+    const agentBackend = settings.agentBackend === "pi" ? "pi" : "opencode";
     // Show the resolved default as the concrete value so saving keeps it.
     const projectsPath = await readProjectsPath(this.config.dataRoot);
     const forwardLlmProfile = settings.forwardLlmProfile !== false;
@@ -2023,6 +2039,24 @@ export class Server {
       <div class="settings-content" id="settings-content">
       <div id="workspace-tab-general">
       <form id="workspace-settings-form">
+        <div class="settings-field">
+          <label for="agentBackend">Execution engine</label>
+          <select id="agentBackend" name="agentBackend">
+            <option value="opencode"${
+      agentBackend === "opencode" ? " selected" : ""
+    }>OpenCode</option>
+            <option value="pi"${
+      agentBackend === "pi" ? " selected" : ""
+    }>pi</option>
+          </select>
+          <p class="settings-field-hint">
+            Which coding agent runs workspace sessions. OpenCode is the
+            original engine; pi is the alternative (same coordination layer,
+            same approvals, same sandbox). Applies to new sessions — running
+            sessions keep their engine.
+          </p>
+        </div>
+
         <div class="settings-field">
           <label for="contextBlock">Context block</label>
           <textarea id="contextBlock" name="contextBlock" rows="4" placeholder="">${
@@ -2116,6 +2150,19 @@ export class Server {
         </div>
 
         <div class="settings-field">
+          <label for="piBinaryPath">pi binary path (optional)</label>
+          <input type="text" id="piBinaryPath" name="piBinaryPath" value="${
+      esc(piBinaryPath)
+    }" placeholder="Auto-detected — set only if Psycheros can't find pi" />
+          <p class="settings-field-hint">
+            Used when the execution engine is set to pi. Psycheros walks PATH
+            for <code>pi.exe</code>/<code>pi.cmd</code>/<code>pi.bat</code>
+            (Windows) or <code>pi</code> (Unix). Set this only if your pi
+            install lives elsewhere. Absolute path to the binary.
+          </p>
+        </div>
+
+        <div class="settings-field">
           <label for="projectsPath">Projects folder</label>
           <input type="text" id="projectsPath" name="projectsPath" value="${
       esc(projectsPath)
@@ -2168,17 +2215,24 @@ export class Server {
       </form>
 
       <div class="workspace-status-card">
-        <h3>OpenCode install</h3>
+        <h3>Engine installs</h3>
         <p id="workspace-opencode-status">Checking...</p>
+        <p id="workspace-pi-status">Checking...</p>
         <script>
           (function() {
             fetch('/api/workspace/status').then(r => r.json()).then(data => {
-              const el = document.getElementById('workspace-opencode-status');
-              if (!el) return;
-              if (data.enabled) {
-                el.textContent = '✓ OpenCode ' + (data.capabilities && data.capabilities.opencodeVersion || '') + ' detected.';
-              } else {
-                el.textContent = '✕ OpenCode not found on PATH. Install from opencode.ai.';
+              const caps = data.capabilities || {};
+              const oc = document.getElementById('workspace-opencode-status');
+              if (oc) {
+                oc.textContent = caps.opencodeInstalled
+                  ? '✓ OpenCode ' + (caps.opencodeVersion || '') + ' detected.'
+                  : '✕ OpenCode not found on PATH. Install from opencode.ai.';
+              }
+              const pi = document.getElementById('workspace-pi-status');
+              if (pi) {
+                pi.textContent = caps.piInstalled
+                  ? '✓ pi ' + (caps.piVersion || '') + ' detected.'
+                  : '✕ pi not found on PATH. Install from pi.dev.';
               }
             }).catch(e => {
               const el = document.getElementById('workspace-opencode-status');

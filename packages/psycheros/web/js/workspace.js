@@ -1118,12 +1118,14 @@ if (document.readyState === "loading") {
 async function saveWorkspaceSettings(form) {
   if (!form) return false;
   const data = {
+    agentBackend: form.agentBackend?.value ?? "opencode",
     contextBlock: form.contextBlock?.value ?? "",
     // partyhardDefault disabled (mode disabled server-side).
     // Field kept in the persisted JSON for compatibility with older saves.
     partyhardDefault: false,
     defaultIsolation: form.defaultIsolation?.value ?? "sandboxed",
     opencodeBinaryPath: form.opencodeBinaryPath?.value ?? "",
+    piBinaryPath: form.piBinaryPath?.value ?? "",
     projectsPath: form.projectsPath?.value ?? "",
     forwardLlmProfile: form.forwardLlmProfile?.checked ?? true,
     alwaysAskPaths: form.alwaysAskPaths?.value ?? "",
