@@ -35,6 +35,7 @@
 
 import type { OpenCodeEvent, OpenCodeRunResult } from "./session.ts";
 import type { DBClient } from "../db/client.ts";
+import type { AgentBackend } from "./supervisor.ts";
 import {
   approvalHold,
   buildOpenCodeRunArgs,
@@ -44,6 +45,7 @@ import {
   workspaceEntityTurnEnded,
   workspaceEntityTurnStarted,
 } from "./supervisor.ts";
+import { buildPiRunArgs, invokePi } from "./pi-backend.ts";
 import {
   broadcastWorkspaceEntityTurn,
   broadcastWorkspaceEvent,
@@ -74,8 +76,18 @@ export interface EngagedSessionArgs {
   llmProfile?: { baseUrl: string; apiKey: string; model: string };
   /** Sandbox wrap (bwrap/sandbox-exec argv) — null for Feral mode. */
   sandboxWrap: { binary: string; args: string[] } | null;
-  /** Env vars for the opencode subprocess (includes PSYCHEROS_OPENCODE_KEY). */
+  /** Env vars for the engine subprocess (PSYCHEROS_OPENCODE_KEY or PSYCHEROS_PI_KEY). */
   opencodeEnv: Record<string, string>;
+  /**
+   * Execution engine. Defaults to "opencode". For "pi", every iteration
+   * reuses one deterministic `--session-id` (no `--continue`), and
+   * `opencodePath` carries the pi binary path.
+   */
+  backend?: AgentBackend;
+  /** pi session ID — reused across all iterations via `--session-id`. */
+  piSessionId?: string;
+  /** pi private agent dir (`--agent-dir`), when a profile is forwarded. */
+  piAgentDir?: string;
   /** Partyhard flag — adds --auto when true. */
   partyhard: boolean;
   /** Entity's display name — labels the entity's turns in the terminal view. */
@@ -175,69 +187,108 @@ export async function runEngagedSession(
   const allEvents: OpenCodeEvent[] = [];
 
   for (let iteration = 1; iteration <= currentMaxIter(); iteration++) {
-    // 1. Build opencode argv. Iteration 1 = initial briefing; subsequent
-    //    iterations use --session <id> --continue with the entity's response.
-    const opencodeArgs = opencodeSessionId
-      ? buildContinueArgs({
-        sandboxDir: args.sandboxPath,
-        sessionId: opencodeSessionId,
+    // 1. Build the engine argv.
+    //    pi: every iteration reuses the same --session-id with the latest
+    //    message — deterministic continuation, no --continue flag. The id
+    //    comes from the supervisor (openSession generates it, resume reads
+    //    it from the session row); the fallbacks are dead code in practice.
+    //    opencode: iteration 1 = initial briefing; subsequent iterations
+    //    use --session <id> --continue with the entity's response.
+    let engineArgs: string[];
+    let piStdinMessage: string | undefined;
+    if (args.backend === "pi") {
+      const piRun = buildPiRunArgs({
+        sessionId: args.piSessionId ?? opencodeSessionId ?? crypto.randomUUID(),
         message: lastEntityResponse,
-        llmProfile: args.llmProfile,
-        partyhard: args.partyhard,
-        opencodeMajor: args.opencodeMajor,
-      })
-      : buildOpenCodeRunArgs({
-        agent: "psycheros-workspace",
-        sandboxDir: args.sandboxPath,
-        partyhard: args.partyhard,
-        message: args.briefing,
-        opencodeMajor: args.opencodeMajor,
         ...(args.llmProfile
           ? { model: `psycheros-forwarded/${args.llmProfile.model}` }
           : {}),
+        ...(args.piAgentDir ? { agentDir: args.piAgentDir } : {}),
+        noContextFiles: true,
       });
+      engineArgs = piRun.args;
+      piStdinMessage = piRun.stdinMessage;
+    } else {
+      engineArgs = opencodeSessionId
+        ? buildContinueArgs({
+          sandboxDir: args.sandboxPath,
+          sessionId: opencodeSessionId,
+          message: lastEntityResponse,
+          llmProfile: args.llmProfile,
+          partyhard: args.partyhard,
+          opencodeMajor: args.opencodeMajor,
+        })
+        : buildOpenCodeRunArgs({
+          agent: "psycheros-workspace",
+          sandboxDir: args.sandboxPath,
+          partyhard: args.partyhard,
+          message: args.briefing,
+          opencodeMajor: args.opencodeMajor,
+          ...(args.llmProfile
+            ? { model: `psycheros-forwarded/${args.llmProfile.model}` }
+            : {}),
+        });
+    }
 
     // The sandbox wrap (bwrap) needs its `--` tail replaced with the new
-    // opencode argv each iteration. buildSandboxArgv put [opencodePath,
-    // ...opencodeArgs] at the end; we need to swap that.
+    // engine argv each iteration. buildSandboxArgv put [binary,
+    // ...args] at the end; we need to swap that.
     const wrapForIter = args.sandboxWrap
       ? rebuildWrapWithNewCommand(
         args.sandboxWrap,
         args.opencodePath,
-        opencodeArgs,
+        engineArgs,
       )
       : null;
 
-    // 2. Invoke opencode (with bwrap wrap if Sandboxed, direct if Feral).
-    const run = await invokeOpenCode(
-      args.opencodePath,
-      opencodeArgs,
-      timeoutMs,
-      args.onChildSpawn,
-      (event) => {
-        allEvents.push(event);
-        // Debug: log tool events to diagnose ask_origin detection
-        if (
-          event.type === "tool_use" || event.type === "tool_call" ||
-          event.type === "tool-result"
-        ) {
-          const part = (event as { part?: Record<string, unknown> }).part;
-          console.log(
-            `[workspace.engaged] event type=${event.type} ` +
-              `tool=${
-                part?.tool ?? part?.name ?? (event as { name?: string }).name
-              } ` +
-              `state=${JSON.stringify(part?.state ?? "").slice(0, 200)}`,
-          );
-        }
-        broadcastWorkspaceEvent(args.conversationId, event);
-        markWorkspaceActivity(args.sessionId);
-      },
-      args.opencodeEnv,
-      wrapForIter ?? undefined,
-      approvalHold(args.sessionId),
-      args.sandboxPath,
-    );
+    // 2. Invoke the engine (with bwrap wrap if Sandboxed, direct if Feral).
+    const run = args.backend === "pi"
+      ? await invokePi({
+        binary: args.opencodePath,
+        args: engineArgs,
+        stdinMessage: piStdinMessage,
+        timeoutMs,
+        onChildSpawn: args.onChildSpawn,
+        onEvent: (event) => {
+          allEvents.push(event);
+          broadcastWorkspaceEvent(args.conversationId, event);
+          markWorkspaceActivity(args.sessionId);
+        },
+        env: args.opencodeEnv,
+        sandboxWrap: wrapForIter ?? undefined,
+        hold: approvalHold(args.sessionId),
+        cwd: args.sandboxPath,
+        expectedSessionId: args.piSessionId,
+      })
+      : await invokeOpenCode(
+        args.opencodePath,
+        engineArgs,
+        timeoutMs,
+        args.onChildSpawn,
+        (event) => {
+          allEvents.push(event);
+          // Debug: log tool events to diagnose ask_origin detection
+          if (
+            event.type === "tool_use" || event.type === "tool_call" ||
+            event.type === "tool-result"
+          ) {
+            const part = (event as { part?: Record<string, unknown> }).part;
+            console.log(
+              `[workspace.engaged] event type=${event.type} ` +
+                `tool=${
+                  part?.tool ?? part?.name ?? (event as { name?: string }).name
+                } ` +
+                `state=${JSON.stringify(part?.state ?? "").slice(0, 200)}`,
+            );
+          }
+          broadcastWorkspaceEvent(args.conversationId, event);
+          markWorkspaceActivity(args.sessionId);
+        },
+        args.opencodeEnv,
+        wrapForIter ?? undefined,
+        approvalHold(args.sessionId),
+        args.sandboxPath,
+      );
 
     totalTokens += run.tokensUsed ?? 0;
     // Also fold in any events invokeOpenCode captured that we missed via
