@@ -1,0 +1,6 @@
+{
+  "enable": true,
+  "lang": "en",
+  "model": "local/Qwen4-35B-A3B",
+  "organiseMode": "auto"
+}

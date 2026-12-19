@@ -2,6 +2,10 @@
 # Runtime data — never commit user/entity data
 # ============================================
 
+nul
+
+
+
 # sqlite-vec extension extracted at daemon boot when run from the
 # workspace root (packages/*/lib/ variants covered below)
 /lib/
