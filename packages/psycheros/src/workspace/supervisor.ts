@@ -26,6 +26,14 @@ import {
 import { renderAgentFile } from "./agent-template.ts";
 import { runEngagedSession } from "./engaged-runner.ts";
 import {
+  buildPiRunArgs,
+  findPiBinary,
+  invokePi,
+  PI_API_KEY_ENV,
+  piCapabilities,
+  writePiSandboxConfig,
+} from "./pi-backend.ts";
+import {
   broadcastWorkspaceEvent,
   broadcastWorkspaceResumed,
   broadcastWorkspaceStalled,
@@ -35,6 +43,13 @@ import { APPROVAL_LIFETIME_MS, getApprovalQueue } from "./approval-queue.ts";
 import { getQueryQueue } from "./query-queue.ts";
 import { classifyPath } from "./permissions.ts";
 import type { SessionPermissionState } from "./permissions.ts";
+
+/**
+ * Which coding-agent engine runs workspace sessions. Selected in the
+ * workspace settings UI (`agentBackend`); OpenCode is the default and the
+ * original engine, pi is the alternative (see pi-backend.ts).
+ */
+export type AgentBackend = "opencode" | "pi";
 
 /**
  * Configuration for the supervisor. Constructed by the server at init time.
@@ -312,10 +327,15 @@ export class WorkspaceSupervisor {
 
     const bwrapPath = await findOnPath("bwrap");
 
+    const pi = await piCapabilities();
+
     return {
       opencodeInstalled: Boolean(opencodePath),
       opencodePath: opencodePath,
       opencodeVersion,
+      piInstalled: pi.installed,
+      piPath: pi.path,
+      piVersion: pi.version,
       bwrapInstalled: Boolean(bwrapPath),
     };
   }
@@ -352,30 +372,58 @@ export class WorkspaceSupervisor {
       : undefined;
 
     await writeAgentsMd(paths);
-    await writeOpenCodeConfig(paths, {
-      mcpHttpOrigin: this.config.selfOrigin,
-      sessionId: conversation.id,
-      partyhard: input.partyhard ?? false,
-      ...(llmProfile
-        ? {
-          llmProfile: { baseUrl: llmProfile.baseUrl, model: llmProfile.model },
-        }
-        : {}),
-    });
     // House rules from workspace-settings.json — standing instructions
     // in the agent file.
     const houseRules = await readHouseRules(this.config.dataRoot);
-    await Deno.writeTextFile(
-      paths.agentFile,
-      renderAgentFile({
-        entityName: this.config.entityName,
-        contextBlock: this.config.contextBlock,
-        mcpServerUrl:
-          `${this.config.selfOrigin}/api/workspace/mcp/${conversation.id}`,
-        isolation: input.isolation,
-        ...(houseRules ? { houseRules } : {}),
-      }),
-    );
+    const agentFileText = renderAgentFile({
+      entityName: this.config.entityName,
+      contextBlock: this.config.contextBlock,
+      mcpServerUrl:
+        `${this.config.selfOrigin}/api/workspace/mcp/${conversation.id}`,
+      isolation: input.isolation,
+      ...(houseRules ? { houseRules } : {}),
+    });
+    const agentBackend = await readAgentBackend(this.config.dataRoot);
+    // pi sandbox config: the agent file goes to .pi/APPEND_SYSTEM.md (pi's
+    // system-prompt addition — loaded with --approve, immune to the
+    // parent-directory context walk). --no-context-files cuts AGENTS.md
+    // discovery, so its content is appended here.
+    let piConfig: { agentDir?: string; model?: string } | undefined;
+    if (agentBackend === "pi") {
+      const agentsMdText = await Deno.readTextFile(paths.agentsMd).catch(
+        () => "",
+      );
+      piConfig = await writePiSandboxConfig(paths.root, {
+        mcpHttpOrigin: this.config.selfOrigin,
+        sessionId: conversation.id,
+        ...(llmProfile
+          ? {
+            llmProfile: {
+              baseUrl: llmProfile.baseUrl,
+              model: llmProfile.model,
+            },
+          }
+          : {}),
+        systemPromptAddition: agentsMdText.trim()
+          ? `${agentFileText}\n\n${agentsMdText}`
+          : agentFileText,
+      });
+    } else {
+      await writeOpenCodeConfig(paths, {
+        mcpHttpOrigin: this.config.selfOrigin,
+        sessionId: conversation.id,
+        partyhard: input.partyhard ?? false,
+        ...(llmProfile
+          ? {
+            llmProfile: {
+              baseUrl: llmProfile.baseUrl,
+              model: llmProfile.model,
+            },
+          }
+          : {}),
+      });
+      await Deno.writeTextFile(paths.agentFile, agentFileText);
+    }
 
     // 3. Create the workspace_sessions row.
     const session = this.config.db.createWorkspaceSession({
@@ -500,28 +548,48 @@ export class WorkspaceSupervisor {
       workdirReal = resolved;
     }
 
-    // 4. Mark as running and resolve OpenCode binary.
+    // 4. Mark as running and resolve the engine binary.
     this.config.db.updateWorkspaceSessionStatus(session.id, "running");
 
-    const opencodePath = (await readOpencodeBinaryPath(this.config.dataRoot)) ??
-      this.config.opencodePathOverride ??
-      (await findOnPath("opencode"));
-    if (!opencodePath) {
-      const error =
-        "opencode binary not found on PATH. Install from https://opencode.ai";
-      this.config.db.updateWorkspaceSessionStatus(session.id, "failed", {
-        error,
-      });
-      return {
-        session: this.config.db.getWorkspaceSession(session.id)!,
-        run: { sessionId: session.id, ok: false, error, rawEvents: [] },
-      };
+    let engineBinary: string;
+    let opencodeMajor = 1;
+    if (agentBackend === "pi") {
+      const piPath = (await readPiBinaryPath(this.config.dataRoot)) ??
+        (await findPiBinary());
+      if (!piPath) {
+        const error =
+          "pi binary not found on PATH. Install from https://pi.dev";
+        this.config.db.updateWorkspaceSessionStatus(session.id, "failed", {
+          error,
+        });
+        return {
+          session: this.config.db.getWorkspaceSession(session.id)!,
+          run: { sessionId: session.id, ok: false, error, rawEvents: [] },
+        };
+      }
+      engineBinary = piPath;
+    } else {
+      const opencodePath =
+        (await readOpencodeBinaryPath(this.config.dataRoot)) ??
+          this.config.opencodePathOverride ??
+          (await findOnPath("opencode"));
+      if (!opencodePath) {
+        const error =
+          "opencode binary not found on PATH. Install from https://opencode.ai";
+        this.config.db.updateWorkspaceSessionStatus(session.id, "failed", {
+          error,
+        });
+        return {
+          session: this.config.db.getWorkspaceSession(session.id)!,
+          run: { sessionId: session.id, ok: false, error, rawEvents: [] },
+        };
+      }
+      engineBinary = opencodePath;
+      // Each use of the workspace tool asks the version afresh: a session's
+      // command line depends on it, and OpenCode may have changed since.
+      opencodeMajor =
+        (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
     }
-
-    // Each use of the workspace tool asks the version afresh: a session's
-    // command line depends on it, and OpenCode may have changed since.
-    const opencodeMajor =
-      (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
 
     const briefingText = input.briefing.goal +
       (input.briefing.context ? `\n\nContext: ${input.briefing.context}` : "") +
@@ -535,22 +603,42 @@ export class WorkspaceSupervisor {
     // flows block waiting for user response. User may not be watching the
     // screen when the query fires.
     const timeoutMs = input.briefing.timeoutMs ?? 30 * 60_000;
-    const args = buildOpenCodeRunArgs({
+    // pi session id — generated here and reused for every spawn of this
+    // session (--session-id is deterministic; no event-stream scraping).
+    const piSessionId = agentBackend === "pi" ? crypto.randomUUID() : undefined;
+    const piRun = agentBackend === "pi"
+      ? buildPiRunArgs({
+        sessionId: piSessionId!,
+        message: briefingText,
+        ...(llmProfile
+          ? { model: `psycheros-forwarded/${llmProfile.model}` }
+          : {}),
+        ...(piConfig?.agentDir ? { agentDir: piConfig.agentDir } : {}),
+        // Cut the parent-directory context walk (a repo CLAUDE.md would
+        // leak into the sandbox); the agent file lives in APPEND_SYSTEM.md.
+        noContextFiles: true,
+      })
+      : undefined;
+    const args = piRun ? piRun.args : buildOpenCodeRunArgs({
       agent: "psycheros-workspace",
       sandboxDir: paths.root,
       partyhard: input.partyhard ?? false,
       message: briefingText,
       opencodeMajor,
-      // If we forwarded a profile, instruct OpenCode to use it via the
+      // If we forwarded a profile, instruct the engine to use it via the
       // psycheros-forwarded/<model> model specifier.
       ...(llmProfile
         ? { model: `psycheros-forwarded/${llmProfile.model}` }
         : {}),
     });
     // API key passed via env var so it never lands in the config file.
-    const opencodeEnv: Record<string, string> = {};
+    const engineEnv: Record<string, string> = {};
     if (llmProfile) {
-      opencodeEnv.PSYCHEROS_OPENCODE_KEY = llmProfile.apiKey;
+      if (agentBackend === "pi") {
+        engineEnv[PI_API_KEY_ENV] = llmProfile.apiKey;
+      } else {
+        engineEnv.PSYCHEROS_OPENCODE_KEY = llmProfile.apiKey;
+      }
     }
 
     // Compute the OS sandbox wrap (bwrap on Linux, sandbox-exec on macOS).
@@ -564,8 +652,8 @@ export class WorkspaceSupervisor {
       projectRoot: this.config.projectRoot,
       dataRoot: this.config.dataRoot,
       ...(workdirReal ? { workdir: workdirReal } : {}),
-      opencodeMajor,
-      binary: opencodePath,
+      ...(agentBackend === "opencode" ? { opencodeMajor } : {}),
+      binary: engineBinary,
       args,
     });
     if (isolation === "feral") {
@@ -620,11 +708,14 @@ export class WorkspaceSupervisor {
           conversationId: conversation.id,
           sandboxPath: paths.root,
           briefing: briefingText,
-          opencodePath,
+          opencodePath: engineBinary,
           opencodeMajor,
           llmProfile,
           sandboxWrap,
-          opencodeEnv,
+          opencodeEnv: engineEnv,
+          backend: agentBackend,
+          piSessionId,
+          piAgentDir: piConfig?.agentDir,
           partyhard: input.partyhard ?? false,
           entityName: this.config.entityName,
           runEntityTurn,
@@ -634,8 +725,27 @@ export class WorkspaceSupervisor {
             this.activeChildren.set(sessionId, child);
           },
         })
+        : agentBackend === "pi"
+        ? invokePi({
+          binary: engineBinary,
+          args: piRun!.args,
+          stdinMessage: piRun!.stdinMessage,
+          timeoutMs,
+          onChildSpawn: (child) => {
+            this.activeChildren.set(sessionId, child);
+          },
+          onEvent: (event) => {
+            this.markSessionActivity(sessionId);
+            broadcastWorkspaceEvent(conversation.id, event);
+          },
+          env: engineEnv,
+          sandboxWrap: sandboxWrap ?? undefined,
+          hold: approvalHold(sessionId),
+          cwd: paths.root,
+          expectedSessionId: piSessionId,
+        })
         : invokeOpenCode(
-          opencodePath,
+          engineBinary,
           args,
           timeoutMs,
           (child) => {
@@ -645,7 +755,7 @@ export class WorkspaceSupervisor {
             this.markSessionActivity(sessionId);
             broadcastWorkspaceEvent(conversation.id, event);
           },
-          opencodeEnv,
+          engineEnv,
           sandboxWrap ?? undefined,
           approvalHold(sessionId),
           paths.root,
@@ -733,22 +843,41 @@ export class WorkspaceSupervisor {
     let run: OpenCodeRunResult;
     this.registerHeartbeat(session.id);
     try {
-      run = await invokeOpenCode(
-        opencodePath,
-        args,
-        timeoutMs,
-        (child) => {
-          this.activeChildren.set(session.id, child);
-        },
-        (event) => {
-          this.markSessionActivity(session.id);
-          broadcastWorkspaceEvent(conversation.id, event);
-        },
-        opencodeEnv,
-        sandboxWrap ?? undefined,
-        approvalHold(session.id),
-        paths.root,
-      );
+      run = agentBackend === "pi"
+        ? await invokePi({
+          binary: engineBinary,
+          args: piRun!.args,
+          stdinMessage: piRun!.stdinMessage,
+          timeoutMs,
+          onChildSpawn: (child) => {
+            this.activeChildren.set(session.id, child);
+          },
+          onEvent: (event) => {
+            this.markSessionActivity(session.id);
+            broadcastWorkspaceEvent(conversation.id, event);
+          },
+          env: engineEnv,
+          sandboxWrap: sandboxWrap ?? undefined,
+          hold: approvalHold(session.id),
+          cwd: paths.root,
+          expectedSessionId: piSessionId,
+        })
+        : await invokeOpenCode(
+          engineBinary,
+          args,
+          timeoutMs,
+          (child) => {
+            this.activeChildren.set(session.id, child);
+          },
+          (event) => {
+            this.markSessionActivity(session.id);
+            broadcastWorkspaceEvent(conversation.id, event);
+          },
+          engineEnv,
+          sandboxWrap ?? undefined,
+          approvalHold(session.id),
+          paths.root,
+        );
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       run = { sessionId: session.id, ok: false, error, rawEvents: [] };
@@ -1009,30 +1138,68 @@ export class WorkspaceSupervisor {
 
     this.config.db.updateWorkspaceSessionStatus(sessionId, "running");
 
-    const opencodePath = (await readOpencodeBinaryPath(this.config.dataRoot)) ??
-      this.config.opencodePathOverride ??
-      (await findOnPath("opencode"));
-    if (!opencodePath) {
-      throw new Error("opencode binary not found on PATH.");
+    const agentBackend = await readAgentBackend(this.config.dataRoot);
+    let engineBinary: string;
+    let opencodeMajor = 1;
+    if (agentBackend === "pi") {
+      const piPath = (await readPiBinaryPath(this.config.dataRoot)) ??
+        (await findPiBinary());
+      if (!piPath) {
+        throw new Error("pi binary not found on PATH.");
+      }
+      engineBinary = piPath;
+    } else {
+      const opencodePath =
+        (await readOpencodeBinaryPath(this.config.dataRoot)) ??
+          this.config.opencodePathOverride ??
+          (await findOnPath("opencode"));
+      if (!opencodePath) {
+        throw new Error("opencode binary not found on PATH.");
+      }
+      engineBinary = opencodePath;
+      // Each use of the workspace tool asks the version afresh: a session's
+      // command line depends on it, and OpenCode may have changed since.
+      opencodeMajor =
+        (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
     }
-    // Each use of the workspace tool asks the version afresh: a session's
-    // command line depends on it, and OpenCode may have changed since.
-    const opencodeMajor =
-      (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
 
     // Reuse the same LLM profile the original session used (looked up fresh —
     // if the user updated the profile since, the new values take effect).
-    // forwardLlmProfile: false → user has OpenCode configured separately
+    // forwardLlmProfile: false → user has the engine configured separately
     // and wants Psycheros to use it as-is. Skip the profile lookup entirely;
     // downstream code already handles undefined llmProfile (no provider
-    // section in opencode.json, no --model arg, no env var).
+    // section, no --model arg, no env var).
     const forwardLlmProfile = await readForwardLlmProfile(this.config.dataRoot);
     const llmProfile = forwardLlmProfile && this.config.getWorkspaceLlmProfile
       ? await this.config.getWorkspaceLlmProfile()
       : undefined;
-    const opencodeEnv: Record<string, string> = {};
+    const engineEnv: Record<string, string> = {};
     if (llmProfile) {
-      opencodeEnv.PSYCHEROS_OPENCODE_KEY = llmProfile.apiKey;
+      if (agentBackend === "pi") {
+        engineEnv[PI_API_KEY_ENV] = llmProfile.apiKey;
+      } else {
+        engineEnv.PSYCHEROS_OPENCODE_KEY = llmProfile.apiKey;
+      }
+    }
+
+    // pi: refresh the sandbox config — idempotent, rewrites mcp.json and
+    // models.json, leaves APPEND_SYSTEM.md untouched. The sandbox dir
+    // survives as long as the session is resumable (retention deletes both
+    // together).
+    let piConfig: { agentDir?: string; model?: string } | undefined;
+    if (agentBackend === "pi") {
+      piConfig = await writePiSandboxConfig(session.sandboxPath, {
+        mcpHttpOrigin: this.config.selfOrigin,
+        sessionId: session.conversationId,
+        ...(llmProfile
+          ? {
+            llmProfile: {
+              baseUrl: llmProfile.baseUrl,
+              model: llmProfile.model,
+            },
+          }
+          : {}),
+      });
     }
 
     // Compute the OS sandbox wrap. Resume honors the original session's
@@ -1052,8 +1219,8 @@ export class WorkspaceSupervisor {
           projectRoot: this.config.projectRoot,
           dataRoot: this.config.dataRoot,
           ...(session.workdir ? { workdir: session.workdir } : {}),
-          opencodeMajor,
-          binary: opencodePath,
+          ...(agentBackend === "opencode" ? { opencodeMajor } : {}),
+          binary: engineBinary,
           args: [], // rebuilt per-iteration by engaged-runner
         });
 
@@ -1065,11 +1232,16 @@ export class WorkspaceSupervisor {
           conversationId: session.conversationId,
           sandboxPath: session.sandboxPath,
           briefing: "(resuming engaged session)", // unused on resume
-          opencodePath,
+          opencodePath: engineBinary,
           opencodeMajor,
           llmProfile,
           sandboxWrap,
-          opencodeEnv,
+          opencodeEnv: engineEnv,
+          backend: agentBackend,
+          // pi: the stored session ID IS the pi session ID — every
+          // continuation reuses it via --session-id.
+          piSessionId: session.opencodeSessionId,
+          piAgentDir: piConfig?.agentDir,
           partyhard: Boolean(session.partyhard),
           entityName: this.config.entityName,
           runEntityTurn: this.config.runEntityTurn,
@@ -1137,8 +1309,21 @@ export class WorkspaceSupervisor {
       };
     }
 
-    // Sync/async resume: one-shot invokeOpenCode with --continue.
-    const args = [
+    // Sync/async resume: one-shot engine invocation continuing the session.
+    // pi: --session-id reopens the same session deterministically; no
+    // --continue flag involved.
+    const piResume = agentBackend === "pi"
+      ? buildPiRunArgs({
+        sessionId: session.opencodeSessionId,
+        message: newInstruction,
+        ...(llmProfile
+          ? { model: `psycheros-forwarded/${llmProfile.model}` }
+          : {}),
+        ...(piConfig?.agentDir ? { agentDir: piConfig.agentDir } : {}),
+        noContextFiles: true,
+      })
+      : undefined;
+    const args = piResume ? piResume.args : [
       ...openCodeRunBase({
         agent: "psycheros-workspace",
         sandboxDir: session.sandboxPath,
@@ -1158,8 +1343,8 @@ export class WorkspaceSupervisor {
       projectRoot: this.config.projectRoot,
       dataRoot: this.config.dataRoot,
       ...(session.workdir ? { workdir: session.workdir } : {}),
-      opencodeMajor,
-      binary: opencodePath,
+      ...(agentBackend === "opencode" ? { opencodeMajor } : {}),
+      binary: engineBinary,
       args,
     });
 
@@ -1167,22 +1352,41 @@ export class WorkspaceSupervisor {
     let run: OpenCodeRunResult;
     this.registerHeartbeat(sessionId);
     try {
-      run = await invokeOpenCode(
-        opencodePath,
-        args,
-        timeoutMs,
-        (child) => {
-          this.activeChildren.set(sessionId, child);
-        },
-        (event) => {
-          this.markSessionActivity(sessionId);
-          broadcastWorkspaceEvent(session.conversationId, event);
-        },
-        opencodeEnv,
-        sandboxWrap ?? undefined,
-        approvalHold(sessionId),
-        session.sandboxPath,
-      );
+      run = agentBackend === "pi"
+        ? await invokePi({
+          binary: engineBinary,
+          args: piResume!.args,
+          stdinMessage: piResume!.stdinMessage,
+          timeoutMs,
+          onChildSpawn: (child) => {
+            this.activeChildren.set(sessionId, child);
+          },
+          onEvent: (event) => {
+            this.markSessionActivity(sessionId);
+            broadcastWorkspaceEvent(session.conversationId, event);
+          },
+          env: engineEnv,
+          sandboxWrap: sandboxWrap ?? undefined,
+          hold: approvalHold(sessionId),
+          cwd: session.sandboxPath,
+          expectedSessionId: session.opencodeSessionId,
+        })
+        : await invokeOpenCode(
+          engineBinary,
+          args,
+          timeoutMs,
+          (child) => {
+            this.activeChildren.set(sessionId, child);
+          },
+          (event) => {
+            this.markSessionActivity(sessionId);
+            broadcastWorkspaceEvent(session.conversationId, event);
+          },
+          engineEnv,
+          sandboxWrap ?? undefined,
+          approvalHold(sessionId),
+          session.sandboxPath,
+        );
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       run = {
@@ -1920,6 +2124,47 @@ async function findOnPath(name: string): Promise<string | undefined> {
     }
   }
   return undefined;
+}
+
+/**
+ * Read the execution-engine preference from workspace-settings.json.
+ * Defaults to `opencode` — any other value (unset, null, "pi" aside)
+ * keeps the original engine.
+ */
+async function readAgentBackend(dataRoot: string): Promise<AgentBackend> {
+  try {
+    const text = await Deno.readTextFile(
+      `${dataRoot}/.psycheros/workspace-settings.json`,
+    );
+    const settings = JSON.parse(text) as { agentBackend?: string };
+    return settings.agentBackend === "pi" ? "pi" : "opencode";
+  } catch {
+    return "opencode";
+  }
+}
+
+/**
+ * Read user-configured pi binary path. Same pattern as
+ * readOpencodeBinaryPath — for installs that don't match the PATH walk.
+ */
+async function readPiBinaryPath(
+  dataRoot: string,
+): Promise<string | undefined> {
+  try {
+    const text = await Deno.readTextFile(
+      `${dataRoot}/.psycheros/workspace-settings.json`,
+    );
+    const settings = JSON.parse(text) as { piBinaryPath?: string };
+    if (
+      typeof settings.piBinaryPath !== "string" ||
+      settings.piBinaryPath.trim().length === 0
+    ) {
+      return undefined;
+    }
+    return settings.piBinaryPath.trim();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
