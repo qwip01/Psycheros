@@ -86,6 +86,10 @@ export interface WorkspaceCapabilities {
   opencodeInstalled: boolean;
   opencodePath?: string;
   opencodeVersion?: string;
+  /** Whether the pi binary is available (alternative execution engine). */
+  piInstalled: boolean;
+  piPath?: string;
+  piVersion?: string;
   /** Whether bwrap sandbox is available (Linux only). */
   bwrapInstalled: boolean;
 }
