@@ -80,6 +80,13 @@ export async function ensureSandbox(
   await Deno.mkdir(skillsDir, { recursive: true }).catch(() => {});
   await bundleSkills(skillsDir, extraSkills);
 
+  // pi discovers skills from .pi/skills (trust-gated — the spawn passes
+  // --approve). Each engine only reads its own directory, so bundling both
+  // keeps the two engines in sync.
+  const piSkillsDir = join(paths.root, ".pi", "skills");
+  await Deno.mkdir(piSkillsDir, { recursive: true }).catch(() => {});
+  await bundleSkills(piSkillsDir, extraSkills);
+
   return paths;
 }
 
