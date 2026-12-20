@@ -27,10 +27,10 @@ import { renderAgentFile } from "./agent-template.ts";
 import { runEngagedSession } from "./engaged-runner.ts";
 import {
   buildPiRunArgs,
-  findPiBinary,
   invokePi,
   PI_API_KEY_ENV,
   piCapabilities,
+  resolvePiBinary,
   writePiSandboxConfig,
 } from "./pi-backend.ts";
 import {
@@ -327,7 +327,7 @@ export class WorkspaceSupervisor {
 
     const bwrapPath = await findOnPath("bwrap");
 
-    const pi = await piCapabilities();
+    const pi = await piCapabilities(this.config.dataRoot);
 
     return {
       opencodeInstalled: Boolean(opencodePath),
@@ -554,8 +554,7 @@ export class WorkspaceSupervisor {
     let engineBinary: string;
     let opencodeMajor = 1;
     if (agentBackend === "pi") {
-      const piPath = (await readPiBinaryPath(this.config.dataRoot)) ??
-        (await findPiBinary());
+      const piPath = await resolvePiBinary(this.config.dataRoot);
       if (!piPath) {
         const error =
           "pi binary not found on PATH. Install from https://pi.dev";
@@ -1142,8 +1141,7 @@ export class WorkspaceSupervisor {
     let engineBinary: string;
     let opencodeMajor = 1;
     if (agentBackend === "pi") {
-      const piPath = (await readPiBinaryPath(this.config.dataRoot)) ??
-        (await findPiBinary());
+      const piPath = await resolvePiBinary(this.config.dataRoot);
       if (!piPath) {
         throw new Error("pi binary not found on PATH.");
       }
@@ -2140,30 +2138,6 @@ async function readAgentBackend(dataRoot: string): Promise<AgentBackend> {
     return settings.agentBackend === "pi" ? "pi" : "opencode";
   } catch {
     return "opencode";
-  }
-}
-
-/**
- * Read user-configured pi binary path. Same pattern as
- * readOpencodeBinaryPath — for installs that don't match the PATH walk.
- */
-async function readPiBinaryPath(
-  dataRoot: string,
-): Promise<string | undefined> {
-  try {
-    const text = await Deno.readTextFile(
-      `${dataRoot}/.psycheros/workspace-settings.json`,
-    );
-    const settings = JSON.parse(text) as { piBinaryPath?: string };
-    if (
-      typeof settings.piBinaryPath !== "string" ||
-      settings.piBinaryPath.trim().length === 0
-    ) {
-      return undefined;
-    }
-    return settings.piBinaryPath.trim();
-  } catch {
-    return undefined;
   }
 }
 
