@@ -5,10 +5,12 @@
  * JSON event stream. OpenCode is the original engine; this module adds Pi
  * (`pi --mode json`) as a drop-in alternative:
  *
- *   - `findPiBinary` / `piVersion` / `piCapabilities`
- *                              — capability detection (mirrors the
- *                                openCodeVersion probe + /api/workspace/status
- *                                fields).
+ *   - `findPiBinary` / `resolvePiBinary` / `piVersion` / `piCapabilities`
+ *                              — binary resolution + capability detection.
+ *                                `resolvePiBinary` is the single source of
+ *                                truth every spawn and the status endpoint
+ *                                share: the `piBinaryPath` setting wins, the
+ *                                PATH walk is the fallback.
  *   - `buildPiRunArgs`         — argv builder (mirrors buildOpenCodeRunArgs).
  *   - `writePiSandboxConfig`   — sandbox config writer (mirrors
  *                                writeOpenCodeConfig): `.pi/mcp.json` points
@@ -135,6 +137,44 @@ export async function findPiBinary(): Promise<string | undefined> {
   return piBinaryCache;
 }
 
+/**
+ * Read the user-configured pi binary path from workspace-settings.json.
+ * Same pattern as the opencode binary-path reader — for installs that don't
+ * match the PATH walk. Returns undefined when unset.
+ */
+async function readPiBinaryPath(
+  dataRoot: string,
+): Promise<string | undefined> {
+  try {
+    const text = await Deno.readTextFile(
+      `${dataRoot}/.psycheros/workspace-settings.json`,
+    );
+    const settings = JSON.parse(text) as { piBinaryPath?: string };
+    if (
+      typeof settings.piBinaryPath !== "string" ||
+      settings.piBinaryPath.trim().length === 0
+    ) {
+      return undefined;
+    }
+    return settings.piBinaryPath.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The single source of truth for which pi binary a session (or the status
+ * endpoint) uses: the `piBinaryPath` setting from the web UI wins, the PATH
+ * walk is the fallback. Every spawn point and detectCapabilities must go
+ * through this so the UI never reports a different binary than the one that
+ * actually runs.
+ */
+export async function resolvePiBinary(
+  dataRoot: string,
+): Promise<string | undefined> {
+  return (await readPiBinaryPath(dataRoot)) ?? (await findPiBinary());
+}
+
 async function findPiOnPath(): Promise<string | undefined> {
   const isWindows = Deno.build.os === "windows";
   // Windows: only executable extensions. The extensionless `pi` npm shim is
@@ -217,8 +257,18 @@ export interface PiCapabilities {
   version?: string;
 }
 
-export async function piCapabilities(): Promise<PiCapabilities> {
-  const path = await findPiBinary();
+/**
+ * Report the pi engine the way sessions will see it. Pass `dataRoot` to
+ * resolve through the `piBinaryPath` setting (what the status endpoint wants,
+ * so the UI matches the binary that actually runs); omit it for a bare PATH
+ * probe.
+ */
+export async function piCapabilities(
+  dataRoot?: string,
+): Promise<PiCapabilities> {
+  const path = dataRoot
+    ? await resolvePiBinary(dataRoot)
+    : await findPiBinary();
   if (!path) return { installed: false };
   const version = await piVersion(path);
   return { installed: true, path, version };
