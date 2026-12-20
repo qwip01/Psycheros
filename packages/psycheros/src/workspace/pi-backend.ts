@@ -268,6 +268,12 @@ export interface PiRunArgs {
 /**
  * Build the argv for `pi --mode json`. `--` stops option parsing so a
  * message starting with `-` or `@` is never read as a flag or file.
+ *
+ * The message travels via stdin when it contains newlines or exceeds the
+ * argv limit: Deno.Command on Windows refuses to spawn .cmd/.bat files with
+ * newline-bearing arguments ("batch file arguments are invalid"), and
+ * briefings always carry `\n\n` between goal and context. Quotes and shell
+ * metacharacters are fine in argv — Deno escapes them correctly.
  */
 export function buildPiRunArgs(input: PiRunArgsInput): PiRunArgs {
   const base = [
@@ -282,7 +288,10 @@ export function buildPiRunArgs(input: PiRunArgsInput): PiRunArgs {
     "--tools",
     input.tools ?? PI_DEFAULT_TOOLS,
   ];
-  if (input.message.length > PI_ARGV_MESSAGE_LIMIT) {
+  if (
+    input.message.length > PI_ARGV_MESSAGE_LIMIT ||
+    /[\r\n]/.test(input.message)
+  ) {
     return { args: base, stdinMessage: input.message };
   }
   return { args: [...base, "--", input.message] };
