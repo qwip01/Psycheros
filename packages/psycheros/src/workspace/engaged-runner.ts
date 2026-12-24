@@ -167,7 +167,7 @@ export async function runEngagedSession(
   // extension takes effect on the next loop iteration after the call.
   const currentMaxIter = () =>
     baseMaxIter + (args.getExtensionIterations?.() ?? 0);
-  const timeoutMs = args.timeoutMs ?? 5 * 60_000;
+  const timeoutMs = args.timeoutMs ?? 100 * 60_000;
 
   let opencodeSessionId: string | undefined = args.resumeFrom
     ?.opencodeSessionId;
