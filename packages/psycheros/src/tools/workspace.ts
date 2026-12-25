@@ -1060,6 +1060,27 @@ async function handleResume(
   }
 
   try {
+    // Engaged sessions run a multi-step entity loop whose turns execute
+    // tools through the shared ToolRegistry — the very registry whose global
+    // lock this tool call holds. resumeSession runs engaged resumes
+    // fire-and-forget (awaiting the loop here would deadlock: the loop's
+    // entity turn would block on the toolLock held by this call), so hand
+    // back an immediate ack; the completion Pulse delivers the outcome.
+    // Sync/async resumes stay inline below: a single engine run, no entity
+    // loop, no deadlock — and the result is returned directly (a Pulse on
+    // top of it was how nine resumes became ten delivery turns in one
+    // thread).
+    if (resolved.mode === "engaged") {
+      await supervisor.resumeSession(resolved.id, newInstruction);
+      return wrap(
+        `Engaged workspace session resumed (id: ${resolved.id}).\n\n` +
+          `New instruction: ${newInstruction}\n\n` +
+          `It is running now in the workspace conversation — it will keep ` +
+          `working until it calls end_session (or hits the iteration cap). ` +
+          `A Pulse will report the outcome here when it finishes.`,
+      );
+    }
+
     const { session, run } = await supervisor.resumeSession(
       resolved.id,
       newInstruction,
