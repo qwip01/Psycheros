@@ -1134,6 +1134,17 @@ export class WorkspaceSupervisor {
           `(This happens if the original run didn't capture the session ID from OpenCode's event stream.)`,
       );
     }
+    // Refuse to resume a session that is already in flight. Engaged resumes
+    // are fire-and-forget (the loop runs in the background and this returns
+    // immediately), so a second resume would start a competing loop on the
+    // same session/conversation. Suspended sessions ARE resumable — that is
+    // the /respond recovery path.
+    if (session.status === "running" || session.status === "pending") {
+      throw new Error(
+        `Session ${sessionId} is already ${session.status} — wait for it to ` +
+          `finish (or cancel it) before resuming.`,
+      );
+    }
 
     this.config.db.updateWorkspaceSessionStatus(sessionId, "running");
 
@@ -1222,88 +1233,96 @@ export class WorkspaceSupervisor {
           args: [], // rebuilt per-iteration by engaged-runner
         });
 
-      let run: OpenCodeRunResult;
-      try {
-        run = await runEngagedSession({
-          db: this.config.db,
-          sessionId: session.id,
-          conversationId: session.conversationId,
-          sandboxPath: session.sandboxPath,
-          briefing: "(resuming engaged session)", // unused on resume
-          opencodePath: engineBinary,
-          opencodeMajor,
-          llmProfile,
-          sandboxWrap,
-          opencodeEnv: engineEnv,
-          backend: agentBackend,
-          // pi: the stored session ID IS the pi session ID — every
-          // continuation reuses it via --session-id.
-          piSessionId: session.opencodeSessionId,
-          piAgentDir: piConfig?.agentDir,
-          partyhard: Boolean(session.partyhard),
-          entityName: this.config.entityName,
-          runEntityTurn: this.config.runEntityTurn,
-          getExtensionIterations: () =>
-            this.iterationExtensions.get(session.id) ?? 0,
-          onChildSpawn: (child) => {
-            this.activeChildren.set(sessionId, child);
-          },
-          resumeFrom: {
-            answer: newInstruction,
-            opencodeSessionId: session.opencodeSessionId,
-          },
+      // Fire-and-forget — mirrors openSession's engaged path. The engaged
+      // loop runs entity turns that execute tools through the shared
+      // ToolRegistry, and resume is typically invoked FROM a tool call
+      // (workspace action:"resume") that holds the registry's global
+      // toolLock. Awaiting the whole loop here would deadlock: the loop's
+      // entity turn blocks on the toolLock held by this very call stack.
+      // So the loop runs in the background and this returns immediately;
+      // the completion Pulse (when notify) is fired by the handler below.
+      const db = this.config.db;
+      const originConversationId = session.originConversationId ??
+        session.conversationId;
+      const onAsyncComplete = this.config.onAsyncComplete;
+
+      const runPromise = runEngagedSession({
+        db: this.config.db,
+        sessionId: session.id,
+        conversationId: session.conversationId,
+        sandboxPath: session.sandboxPath,
+        briefing: "(resuming engaged session)", // unused on resume
+        opencodePath: engineBinary,
+        opencodeMajor,
+        llmProfile,
+        sandboxWrap,
+        opencodeEnv: engineEnv,
+        backend: agentBackend,
+        // pi: the stored session ID IS the pi session ID — every
+        // continuation reuses it via --session-id.
+        piSessionId: session.opencodeSessionId,
+        piAgentDir: piConfig?.agentDir,
+        partyhard: Boolean(session.partyhard),
+        entityName: this.config.entityName,
+        runEntityTurn: this.config.runEntityTurn,
+        getExtensionIterations: () =>
+          this.iterationExtensions.get(session.id) ?? 0,
+        onChildSpawn: (child) => {
+          this.activeChildren.set(sessionId, child);
+        },
+        resumeFrom: {
+          answer: newInstruction,
+          opencodeSessionId: session.opencodeSessionId,
+        },
+      });
+
+      runPromise
+        .then(async (run) => {
+          // Suspended again (ask_user fired on resume). Re-mark suspended;
+          // the user's next answer resumes it again. No Pulse — the
+          // sub-bar's "needs input" state is the recovery path.
+          if (run.suspended) {
+            db.updateWorkspaceSessionStatus(sessionId, "suspended", {
+              opencodeSessionId: run.sessionId,
+            });
+            this.activeChildren.delete(sessionId);
+            return;
+          }
+
+          run = this.finishRun(sessionId, session.conversationId, run);
+          if (run.tokensUsed) {
+            db.incrementWorkspaceSessionTokens(sessionId, run.tokensUsed);
+          }
+          if (run.finalText) {
+            db.setWorkspaceSessionSummary(sessionId, run.finalText);
+          }
+          // Fire onAsyncComplete so the entity in main chat gets a Pulse
+          // with the resumed result. Without this, the resumed engaged
+          // workspace completes silently and the entity never learns what
+          // happened.
+          if (notify) {
+            onAsyncComplete?.(sessionId, originConversationId, run);
+          }
+          this.activeChildren.delete(sessionId);
+          cleanupSessionPending(sessionId);
+        })
+        .catch((err) => {
+          const error = err instanceof Error ? err.message : String(err);
+          db.updateWorkspaceSessionStatus(sessionId, "failed", { error });
+          if (notify) {
+            onAsyncComplete?.(sessionId, originConversationId, null);
+          }
+          this.activeChildren.delete(sessionId);
+          cleanupSessionPending(sessionId);
         });
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        run = {
-          sessionId: session.opencodeSessionId,
-          ok: false,
-          error,
-          rawEvents: [],
-        };
-      }
-
-      // Suspended again (ask_user fired on resume). Re-mark suspended.
-      if (run.suspended) {
-        this.config.db.updateWorkspaceSessionStatus(sessionId, "suspended", {
-          opencodeSessionId: run.sessionId,
-        });
-        this.activeChildren.delete(sessionId);
-        return {
-          session: this.config.db.getWorkspaceSession(sessionId)!,
-          run,
-        };
-      }
-
-      run = this.finishRun(sessionId, session.conversationId, run);
-      if (run.tokensUsed) {
-        this.config.db.incrementWorkspaceSessionTokens(
-          sessionId,
-          run.tokensUsed,
-        );
-      }
-      this.activeChildren.delete(sessionId);
-      cleanupSessionPending(sessionId);
-
-      // Fire onAsyncComplete so the entity in main chat gets a Pulse with
-      // the resumed result. Without this, the resumed engaged workspace
-      // completes silently and the entity never learns what happened.
-      // (Initial openSession run fires this via runPromise.then; resume
-      // doesn't go through that path.)
-      if (run.finalText) {
-        this.config.db.setWorkspaceSessionSummary(sessionId, run.finalText);
-      }
-      if (notify) {
-        this.config.onAsyncComplete?.(
-          sessionId,
-          session.originConversationId ?? session.conversationId,
-          run,
-        );
-      }
 
       return {
-        session: this.config.db.getWorkspaceSession(sessionId)!,
-        run,
+        session: db.getWorkspaceSession(sessionId)!,
+        run: {
+          sessionId: session.opencodeSessionId ?? "",
+          ok: true,
+          rawEvents: [],
+        },
       };
     }
 
